@@ -1,0 +1,4 @@
+# Netscape HTTP Cookie File
+# This is a placeholder used by scripts/test_ytdlp.js.
+# Real cookies are exported at runtime to userData/site-cookies.txt and are
+# never committed to the repository. Do not put real cookie values here.
