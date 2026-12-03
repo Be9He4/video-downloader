@@ -1,5 +1,6 @@
 import { ipcRenderer, contextBridge } from 'electron';
 import type {
+  PageRef,
   VideoInfo,
   DownloadProgress,
   AppSettings,
@@ -14,16 +15,16 @@ import type {
 // (the previous navigate/goBack/goForward/reload handlers had no main-side
 // counterpart and were dead code).
 contextBridge.exposeInMainWorld('electronAPI', {
-  onShowDownloadDialog: (callback: (url: string) => void) => {
-    const listener = (_event: unknown, url: string) => callback(url);
+  onShowDownloadDialog: (callback: (page: PageRef) => void) => {
+    const listener = (_event: unknown, page: PageRef) => callback(page);
     ipcRenderer.on('show-download-dialog', listener);
     return () => ipcRenderer.removeListener('show-download-dialog', listener);
   },
-  getVideoInfo: (url: string, extractedData: ExtractedData | null) =>
-    ipcRenderer.invoke('get-video-info', url, extractedData) as Promise<VideoInfoResult>,
+  getVideoInfo: (url: string, extractedData: ExtractedData | null, page?: PageRef) =>
+    ipcRenderer.invoke('get-video-info', url, extractedData, page) as Promise<VideoInfoResult>,
   getInjectPath: () => ipcRenderer.sendSync('get-inject-path-sync') as string,
-  downloadVideo: (videoInfo: VideoInfo, formatId: string) =>
-    ipcRenderer.invoke('download-video', videoInfo, formatId) as Promise<DownloadVideoResult>,
+  downloadVideo: (videoInfo: VideoInfo, formatId: string, taskId?: string) =>
+    ipcRenderer.invoke('download-video', videoInfo, formatId, taskId) as Promise<DownloadVideoResult>,
   cancelDownload: (taskId: string) =>
     ipcRenderer.invoke('cancel-download', taskId) as Promise<boolean>,
   openDownloadsFolder: () => ipcRenderer.send('open-downloads-folder'),

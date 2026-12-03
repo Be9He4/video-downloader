@@ -1,12 +1,15 @@
 import { app, BrowserWindow, ipcMain, shell, dialog, nativeTheme, session } from 'electron';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import ffmpegStatic from 'ffmpeg-static';
 console.log('Electron main process starting...');
 import path from 'node:path';
 import youtubedl from 'youtube-dl-exec';
-import type { VideoInfo, VideoFormat, DownloadProgress, AppSettings } from '../src/shared/types';
+import { bilibiliInfo, ytInfo } from './metadata';
+import { cookieTarget, serializeCookies, formatSelector, failureReason, isCertificateFailure, PageMedia, metadataArgs, downloadArgs } from './download-policy';
+import type { PageRef, ExtractedData, VideoInfoResult, VideoInfo, DownloadProgress, AppSettings } from '../src/shared/types';
 
 // ffmpeg-static is bundled by Vite, so its `__dirname`-based path resolves
 // relative to dist-electron (dev) or app.asar (prod). Both need rewriting:
@@ -26,14 +29,14 @@ function getFFmpegPath(): string {
 // youtube-dl-exec is external (not bundled); its constants resolve the yt-dlp
 // binary at runtime. Only the prod asar -> asar.unpacked rewrite is needed.
 function getYtDlpPath(): string {
-  const p = youtubedl.constants?.YOUTUBE_DL_PATH || 'yt-dlp';
+  const p = (youtubedl as typeof youtubedl & { constants: { YOUTUBE_DL_PATH: string } }).constants.YOUTUBE_DL_PATH;
   if (p.includes('app.asar')) {
     return p.replace('app.asar', 'app.asar.unpacked');
   }
   return p;
 }
 
-const customYoutubedl = youtubedl.create ? youtubedl.create(getYtDlpPath()) : youtubedl;
+const runFile = promisify(execFile);
 
 const MAX_CONCURRENT_DOWNLOADS = 8;
 let activeDownloads = 0;
@@ -82,6 +85,10 @@ function processDownloadQueue() {
 // Used when the renderer has no extractedData (e.g. playlist episodes), so they
 // still take the fast DASH-direct path instead of falling back to yt-dlp.
 // Best-effort: any failure returns nulls and the caller falls back to yt-dlp.
+function isBilibiliUrl(url: string) {
+  try { return /(^|\.)bilibili\.com$/i.test(new URL(url).hostname); } catch { return false; }
+}
+
 async function fetchBilibiliPageData(targetUrl: string) {
   try {
     const res = await session.defaultSession.fetch(targetUrl, {
@@ -103,13 +110,13 @@ async function fetchBilibiliPageData(targetUrl: string) {
       isBilibiliLogin: cookies.some((c) => c.name === 'SESSDATA'),
     };
   } catch (e) {
+    if (isCertificateFailure(failureReason(e))) throw e;
     console.warn('fetchBilibiliPageData failed, will fall back to yt-dlp:', e);
     return { playinfoStr: null, title: '', thumbnail: '', isBilibiliLogin: false };
   }
 }
 
-// Global sniffer to store recent video URLs detected via network requests
-export const sniffedVideoUrls: Set<string> = new Set();
+const pageMedia = new PageMedia();
 
 /** True only for http(s) URLs pointing at a public (non-local/private) host.
  *  Stops sniffed or DOM-extracted media URLs from turning the privileged main
@@ -184,7 +191,7 @@ function createWindow() {
     height: 800,
     show: true,
     center: true,
-    icon: path.join(process.env.VITE_PUBLIC, 'icon.png'),
+    icon: path.join(process.env.VITE_PUBLIC!, 'icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
@@ -211,7 +218,8 @@ function createWindow() {
 // Handle download trigger
   ipcMain.on('trigger-download-menu', async (event, url) => {
     // Send message to React UI to show the download dialog
-    win?.webContents.send('show-download-dialog', url);
+    const page = pageMedia.current(event.sender.id, url);
+    if (page && event.senderFrame === event.sender.mainFrame) win?.webContents.send('show-download-dialog', page);
   });
 
   ipcMain.on('get-inject-path-sync', (event) => {
@@ -272,7 +280,7 @@ function createWindow() {
     return getSettings();
   });
 
-  ipcMain.handle('save-settings', (event, settings) => {
+  ipcMain.handle('save-settings', (_event, settings) => {
     return saveSettings(settings);
   });
 
@@ -287,42 +295,24 @@ function createWindow() {
     return null;
   });
 
-async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com', taskId?: string) {
-  let cookies;
-  try {
-    const parsedUrl = new URL(targetUrl);
-    const domainUrl = `${parsedUrl.protocol}//${parsedUrl.hostname}`;
-    cookies = await session.defaultSession.cookies.get({ url: domainUrl });
-  } catch {
-    cookies = await session.defaultSession.cookies.get({ url: 'https://www.bilibili.com' });
-  }
-
-  let content = '# Netscape HTTP Cookie File\n# This is a generated file!  Do not edit.\n\n';
-
-  for (const c of cookies) {
-    // c.domain may be empty for some cookies; fall back to the request host
-    // without throwing (targetUrl can be 'unknown' for edge-case videoInfo).
-    const rawDomain = c.domain || (() => { try { return new URL(targetUrl).hostname; } catch { return 'bilibili.com'; } })();
-    const domain = rawDomain.startsWith('.') ? rawDomain : `.${rawDomain}`;
-    const includeSubdomains = domain.startsWith('.') ? 'TRUE' : 'FALSE';
-    const cookiePath = c.path || '/';
-    const secure = c.secure ? 'TRUE' : 'FALSE';
-    const expiration = c.expirationDate ? Math.floor(c.expirationDate) : 0;
-    content += `${domain}\t${includeSubdomains}\t${cookiePath}\t${secure}\t${expiration}\t${c.name}\t${c.value}\n`;
-  }
-
-  // Per-task cookie file so concurrent downloads for different sites don't
-  // overwrite each other's cookies. Caller deletes it after use.
-  const suffix = taskId ? `-${taskId}` : `-${randomUUID()}`;
-  const targetPath = path.join(app.getPath('userData'), `site-cookies${suffix}.txt`);
-  fs.writeFileSync(targetPath, content);
-  return targetPath;
+async function writeCookiesToFile(url: string, taskId: string = randomUUID()) {
+  const target = cookieTarget(url);
+  const cookies = await session.defaultSession.cookies.get({ url: target });
+  const file = path.join(app.getPath('userData'), `site-cookies-${taskId}.txt`);
+  await fs.promises.writeFile(file, serializeCookies(cookies, target), { mode: 0o600 });
+  return file;
 }
 
-  ipcMain.handle('get-video-info', async (event, url, extractedData) => {
-    try {
-      console.log('Fetching info for:', url);
+  const stalePage = { success: false, error: 'The page changed. Analyze the current page again.' } as const;
+  ipcMain.handle('get-video-info', async (_event, url: string, data: ExtractedData | null, page?: PageRef) => {
+    if (page && (page.url !== url || !pageMedia.media(page))) return stalePage;
+    const result = await resolveVideo(url, page ? data : null, page);
+    return page && !pageMedia.media(page) ? stalePage : result;
+  });
 
+  async function resolveVideo(url: string, extractedData: ExtractedData | null, page?: PageRef): Promise<VideoInfoResult> {
+    try {
+      cookieTarget(url);
       // Check if it's a DOM-extracted playlist
       if (extractedData && extractedData.episodes && extractedData.episodes.length > 1) {
          console.log('Detected playlist from DOM:', extractedData.episodes.length, 'episodes');
@@ -336,7 +326,7 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
          };
       }
 
-      if (url.includes('bilibili.com')) {
+      if (isBilibiliUrl(url)) {
         let playinfoStr = extractedData?.playinfoStr;
         let title = extractedData?.title;
         let thumbnail = extractedData?.thumbnail;
@@ -353,152 +343,22 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
           if (isBilibiliLogin === undefined) isBilibiliLogin = fetched.isBilibiliLogin;
         }
 
-        // Parse defensively: a malformed playinfo must NOT abort the whole
-        // handler. We fall through to yt-dlp below instead.
-        let playinfo: Record<string, unknown> | null = null;
-        if (playinfoStr && playinfoStr !== 'undefined') {
-          try {
-            playinfo = JSON.parse(playinfoStr);
-          } catch (e) {
-            console.warn('playinfo JSON parse failed, falling back to yt-dlp', e);
-          }
-        }
-
-        if (playinfo && playinfo.data && playinfo.data.dash && Array.isArray(playinfo.data.dash.video) && playinfo.data.dash.video.length > 0) {
-          console.log('playinfo data is valid');
-
-          const formats: VideoFormat[] = [];
-
-          let bestAudioUrl = '';
-          if (playinfo.data.dash.audio && playinfo.data.dash.audio.length > 0) {
-            // Copy before sorting so we don't mutate the parsed playinfo object.
-            const sortedAudio = [...playinfo.data.dash.audio].sort((a, b) => b.bandwidth - a.bandwidth);
-            bestAudioUrl = sortedAudio[0].baseUrl;
-          }
-
-          for (const v of playinfo.data.dash.video) {
-            let note = `${v.height}p`;
-            // Treat ~60fps and above as high-framerate (covers 59.94/60/120).
-            if (Number(v.frameRate) >= 59) note += ' 60FPS';
-
-            // Map codec names to human readable formats
-            let codecName = 'AVC (H.264)';
-            if (v.codecs && v.codecs.startsWith('hev')) codecName = 'HEVC (H.265)';
-            else if (v.codecs && v.codecs.startsWith('av01')) codecName = 'AV1';
-
-            note += ` / ${codecName}`;
-
-            formats.push({
-              format_id: `bilibili-${v.id}-${v.codecs}`,
-              ext: 'mp4',
-              vcodec: codecName,
-              acodec: bestAudioUrl ? 'mp4a' : 'none',
-              resolution: `${v.width}x${v.height}`,
-              format_note: note,
-              fps: v.frameRate ? parseFloat(v.frameRate) : 30,
-              url: v.baseUrl,
-              audioUrl: bestAudioUrl
-            });
-          }
-
-          const duration = playinfo.data.timelength ? Math.floor(playinfo.data.timelength / 1000) : (playinfo.data.dash.duration || 0);
-
-          return {
-            success: true,
-            data: {
-              id: 'bilibili-video',
-              webpage_url: url,
-              title: (title || 'Bilibili Video').replace('_哔哩哔哩_bilibili', '').trim(),
-              thumbnail: thumbnail,
-              duration: duration,
-              duration_string: `${Math.floor(duration / 60)}:${String(duration % 60).padStart(2, '0')}`,
-              extractor_key: 'Bilibili',
-              isBilibiliLogin: isBilibiliLogin,
-              formats: formats
-            }
-          };
-        }
+        const info = playinfoStr && bilibiliInfo(playinfoStr, url, title, thumbnail || undefined, isBilibiliLogin);
+        if (info) return { success: true, data: info };
       }
 
-      console.log('Falling back to yt-dlp');
-      // Extract cookies and write to Netscape format for yt-dlp (fallback for other sites)
       const cookiePath = await writeCookiesToFile(url);
-
-      let output!: Record<string, unknown>;
       try {
-        output = await customYoutubedl(url, {
-          dumpSingleJson: true,
-          noCheckCertificates: true,
-          noWarnings: true,
-          preferFreeFormats: true,
-          flatPlaylist: true,
-          yesPlaylist: true,
-          cookies: cookiePath
-        });
+        const { stdout } = await runFile(getYtDlpPath(), metadataArgs(url, cookiePath), { maxBuffer: 128 * 1024 * 1024 });
+        return { success: true, data: ytInfo(JSON.parse(stdout), url) };
       } finally {
-        // Per-task cookie file: clean up so credentials don't persist on disk.
-        fs.promises.unlink(cookiePath).catch(() => {});
+        await fs.promises.unlink(cookiePath).catch(() => {});
       }
-      
-      if (output._type === 'playlist' && output.entries) {
-        console.log('yt-dlp detected playlist with', output.entries.length, 'entries');
-        return {
-          success: true,
-          data: {
-            isPlaylist: true,
-            title: output.title || 'Playlist',
-            episodes: output.entries.map((e) => ({
-              id: e.id,
-              title: e.title,
-              url: e.url || e.webpage_url || url
-            }))
-          }
-        };
-      }
-      
-      // Normalize yt-dlp formats
-      const validFormats = (output.formats || []).filter((f) => f.vcodec !== 'none');
-      output.formats = validFormats.map((f) => {
-        let note = f.format_note || `${f.height || '?'}p`;
-        if (f.fps) note += ` ${f.fps}FPS`;
-        
-        let codecName = f.vcodec || 'Unknown';
-        if (codecName.startsWith('avc')) codecName = 'AVC (H.264)';
-        else if (codecName.startsWith('hev') || codecName.startsWith('h265')) codecName = 'HEVC (H.265)';
-        else if (codecName.startsWith('av01') || codecName.startsWith('vp9')) codecName = codecName.split('.')[0].toUpperCase();
-        
-        note += ` / ${codecName}`;
-        
-        return {
-          format_id: f.format_id,
-          ext: f.ext || 'mp4',
-          vcodec: codecName,
-          acodec: f.acodec || 'none',
-          resolution: f.resolution || (f.width ? `${f.width}x${f.height}` : 'Unknown'),
-          format_note: note,
-          fps: f.fps || 30,
-          url: f.url
-        };
-      });
-      
-      // Reverse so highest quality is first
-      output.formats.reverse();
-      
-      if (output.duration && !output.duration_string) {
-        output.duration_string = `${Math.floor(output.duration / 60)}:${String(output.duration % 60).padStart(2, '0')}`;
-      }
-      if (!output.extractor_key) {
-        output.extractor_key = 'Generic';
-      }
-
-      console.log('yt-dlp output success, formats:', output.formats.length);
-      return { success: true, data: output };
     } catch (error) {
-      console.error('yt-dlp error:', error);
-      
-      // Fallback Generic Extractor
-      const allVideos = [...new Set([...(extractedData?.videos || []), ...Array.from(sniffedVideoUrls)])]
-        .filter(isPublicHttpUrl);
+      const reason = failureReason(error);
+      if (isCertificateFailure(reason)) return { success: false, error: reason };
+      const media = pageMedia.media(page);
+      const allVideos = media ? [...new Set([...(extractedData?.videos || []), ...media])].filter(isPublicHttpUrl) : [];
 
       if (allVideos.length > 0) {
         console.log('Using fallback Generic DOM Extractor with', allVideos.length, 'videos');
@@ -530,17 +390,24 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
         };
       }
 
-      return { success: false, error: error.message };
+      return { success: false, error: reason };
     }
-  });
+  }
 
-  ipcMain.handle('download-video', async (event, videoInfo: VideoInfo, formatId: string) => {
+  ipcMain.handle('download-video', async (_event, videoInfo: VideoInfo, formatId: string, requestedId?: string) => {
     try {
       const url = videoInfo.webpage_url || videoInfo.url || 'unknown';
       console.log(`Downloading ${url} with format ${formatId}`);
 
-      const taskId = randomUUID();
-      const cookiePath = await writeCookiesToFile(url, taskId);
+      if (requestedId !== undefined && (typeof requestedId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestedId))) throw new Error('Invalid task id');
+      const taskId = requestedId ?? randomUUID();
+      const selected = videoInfo.formats?.find(f => f.format_id === formatId);
+      if (!selected) throw new Error('Selected video format is no longer available');
+      const direct = formatId.startsWith('bilibili-') || formatId.startsWith('generic-video-');
+      if (direct && !selected.url) throw new Error('Missing direct video URL');
+      const selector = direct ? '' : formatSelector(selected);
+      const cookiePath = direct ? undefined : await writeCookiesToFile(url, taskId);
+      const removeCookie = () => { if (cookiePath) void fs.promises.unlink(cookiePath).catch(() => {}); };
       // Sanitize for Windows: strip illegal chars + control chars, trim
       // trailing spaces/dots (forbidden in NTFS), and cap length.
       const cleanTitle = (videoInfo.title || 'Video')
@@ -589,7 +456,7 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
         if (queueCleanedUp) return;
         queueCleanedUp = true;
         reservedPaths.delete(finalPath);
-        fs.promises.unlink(cookiePath).catch(() => {});
+        removeCookie();
       };
 
       const executeDownload = () => {
@@ -598,7 +465,7 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
           activeDownloads--;
           cancelledTaskIds.delete(taskId);
           reservedPaths.delete(finalPath);
-          fs.promises.unlink(cookiePath).catch(() => {});
+          removeCookie();
           processDownloadQueue();
           return;
         }
@@ -617,19 +484,19 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
           activeDownloads--;
           activeCancellers.delete(taskId);
           reservedPaths.delete(finalPath);
-          fs.promises.unlink(cookiePath).catch(() => {});
+          removeCookie();
           processDownloadQueue();
         };
 
         // Finalize on process close. A user-initiated cancel suppresses the
         // spurious error status (the cancel handler already sent 'cancelled').
-        const finalize = (code: number | null) => {
+        const finalize = (code: number | null, error = 'Download failed') => {
           if (cancelledTaskIds.has(taskId)) {
             cancelledTaskIds.delete(taskId);
           } else if (code === 0) {
             sendProgress({ id: taskId, status: 'completed', progress: 100, eta: 'Finished' });
           } else {
-            sendProgress({ id: taskId, status: 'error', eta: 'Failed' });
+            sendProgress({ id: taskId, status: 'error', error, eta: 'Failed' });
           }
           onComplete();
         };
@@ -638,129 +505,110 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
         // The format_id prefix is the source of truth; the old
         // `url.includes('bilibili.com/video/')` check broke bangumi episodes
         // whose URL is /bangumi/play/epXXX.
-        if (formatId.startsWith('bilibili-') || formatId.startsWith('generic-video-')) {
-          const targetFormat = videoInfo.formats?.find((f) => f.format_id === formatId);
-
-          const videoUrl = targetFormat?.url || '';
-          const audioUrl = targetFormat?.audioUrl || '';
-
-          if (videoUrl) {
-            // Reject non-public URLs (internal IPs / cloud metadata) before
-            // ffmpeg fetches them from the privileged main process — SSRF
-            // guard applied consistently with the sniffed/generic paths.
-            if (!isPublicHttpUrl(videoUrl) || (audioUrl && !isPublicHttpUrl(audioUrl))) {
-              console.error('Blocked non-public download URL:', videoUrl);
-              sendProgress({ id: taskId, status: 'error', eta: 'Blocked non-public URL' });
-              onComplete();
-              return;
-            }
-            console.log('Downloading via ffmpeg directly:', finalPath);
-
-            const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-            const headers = url.includes('bilibili.com')
-              ? `Referer: https://www.bilibili.com\r\nUser-Agent: ${ua}\r\n`
-              : `Referer: ${url}\r\nUser-Agent: ${ua}\r\n`;
-
-            const args = ['-y', '-headers', headers, '-i', videoUrl];
-            if (audioUrl) {
-              args.push('-headers', headers, '-i', audioUrl);
-            }
-            args.push('-c', 'copy', finalPath);
-
-            const ffmpegProcess = spawn(getFFmpegPath(), args);
-            activeCancellers.set(taskId, () => ffmpegProcess.kill());
-
-            // 'error' fires on ENOENT/binary-missing; without a listener Node
-            // treats it as an uncaught exception and crashes the main process.
-            // Guard against double-finalize since 'close' may also fire.
-            let ffmpegFinalized = false;
-            const safeFinalize = (code: number | null) => {
-              if (ffmpegFinalized) return;
-              ffmpegFinalized = true;
-              finalize(code);
-            };
-            ffmpegProcess.on('error', (err) => {
-              console.error('ffmpeg spawn error:', err.message);
-              safeFinalize(-1);
-            });
-
-            // duration 0/unknown is legitimate (generic direct links) — must
-            // NOT fall back to 1s or progress saturates at 100% instantly.
-            const durationSeconds = (videoInfo.duration && videoInfo.duration > 0) ? videoInfo.duration : 0;
-
-            ffmpegProcess.stderr.on('data', (data) => {
-              if (cancelledTaskIds.has(taskId)) return; // cancel won: don't clobber status
-              const str = data.toString();
-              // Parse progress: time=00:00:15.34 speed=1.23x
-              const timeMatch = str.match(/time=(\d{2}):(\d{2}):(\d{2}\.\d+)/);
-              const speedMatch = str.match(/speed=\s*([\d.]+)x/);
-
-              if (timeMatch) {
-                const h = parseInt(timeMatch[1]);
-                const m = parseInt(timeMatch[2]);
-                const s = parseFloat(timeMatch[3]);
-                const currentSeconds = h * 3600 + m * 60 + s;
-
-                // Unknown duration: report indeterminate progress (0) instead
-                // of saturating at 100% and flipping to 'merging'.
-                const progress = durationSeconds > 0
-                  ? Math.min(100, Math.round((currentSeconds / durationSeconds) * 100))
-                  : 0;
-                let speed = 'N/A';
-                let eta = 'Calculating...';
-
-                if (speedMatch) {
-                  const speedMult = parseFloat(speedMatch[1]);
-                  speed = speedMult.toFixed(2) + 'x speed';
-                  if (durationSeconds > 0) {
-                    const remainingSecs = (durationSeconds - currentSeconds) / speedMult;
-                    if (remainingSecs > 0) {
-                      eta = `${Math.floor(remainingSecs / 60)}m ${Math.floor(remainingSecs % 60)}s remaining`;
-                    }
-                  }
-                }
-
-                sendProgress({
-                  id: taskId,
-                  progress,
-                  speed,
-                  eta,
-                  status: durationSeconds > 0 && progress >= 100 ? 'merging' : 'downloading',
-                });
-              }
-            });
-
-            ffmpegProcess.on('close', (code) => safeFinalize(code));
+        if (direct) {
+          const videoUrl = selected.url;
+          const audioUrl = selected.audioUrl;
+          // Reject non-public URLs (internal IPs / cloud metadata) before
+          // ffmpeg fetches them from the privileged main process — SSRF
+          // guard applied consistently with the sniffed/generic paths.
+          if (!isPublicHttpUrl(videoUrl) || (audioUrl && !isPublicHttpUrl(audioUrl))) {
+            console.error('Blocked non-public download URL:', videoUrl);
+            sendProgress({ id: taskId, status: 'error', error: 'Blocked non-public URL' });
+            onComplete();
             return;
           }
+          console.log('Downloading via ffmpeg directly:', finalPath);
+
+          const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+          const headers = isBilibiliUrl(url)
+            ? `Referer: https://www.bilibili.com\r\nUser-Agent: ${ua}\r\n`
+            : `Referer: ${url}\r\nUser-Agent: ${ua}\r\n`;
+
+          const inputArgs = (source: string) => [
+            ...(source.startsWith('https:') ? ['-tls_verify', '1'] : []), '-headers', headers, '-i', source,
+          ];
+          const args = ['-y', ...inputArgs(videoUrl)];
+          if (audioUrl) {
+            args.push(...inputArgs(audioUrl));
+          }
+          args.push('-c', 'copy', finalPath);
+
+          const ffmpegProcess = spawn(getFFmpegPath(), args);
+          activeCancellers.set(taskId, () => ffmpegProcess.kill());
+
+          // 'error' fires on ENOENT/binary-missing; without a listener Node
+          // treats it as an uncaught exception and crashes the main process.
+          // Guard against double-finalize since 'close' may also fire.
+          let ffmpegFinalized = false;
+          let ffmpegError = '';
+          const safeFinalize = (code: number | null) => {
+            if (ffmpegFinalized) return;
+            ffmpegFinalized = true;
+            finalize(code, failureReason(ffmpegError || 'Media download failed'));
+          };
+          ffmpegProcess.on('error', (err) => {
+            ffmpegError = err.message;
+            safeFinalize(-1);
+          });
+
+          // duration 0/unknown is legitimate (generic direct links) — must
+          // NOT fall back to 1s or progress saturates at 100% instantly.
+          const durationSeconds = (videoInfo.duration && videoInfo.duration > 0) ? videoInfo.duration : 0;
+
+          ffmpegProcess.stderr.on('data', (data) => {
+            if (cancelledTaskIds.has(taskId)) return; // cancel won: don't clobber status
+            const str = data.toString();
+            ffmpegError = (ffmpegError + str).slice(-4096);
+            // Parse progress: time=00:00:15.34 speed=1.23x
+            const timeMatch = str.match(/time=(\d{2}):(\d{2}):(\d{2}\.\d+)/);
+            const speedMatch = str.match(/speed=\s*([\d.]+)x/);
+
+            if (timeMatch) {
+              const h = parseInt(timeMatch[1]);
+              const m = parseInt(timeMatch[2]);
+              const s = parseFloat(timeMatch[3]);
+              const currentSeconds = h * 3600 + m * 60 + s;
+
+              // Unknown duration: report indeterminate progress (0) instead
+              // of saturating at 100% and flipping to 'merging'.
+              const progress = durationSeconds > 0
+                ? Math.min(100, Math.round((currentSeconds / durationSeconds) * 100))
+                : 0;
+              let speed = 'N/A';
+              let eta = 'Calculating...';
+
+              if (speedMatch) {
+                const speedMult = parseFloat(speedMatch[1]);
+                speed = speedMult.toFixed(2) + 'x speed';
+                if (durationSeconds > 0) {
+                  const remainingSecs = (durationSeconds - currentSeconds) / speedMult;
+                  if (remainingSecs > 0) {
+                    eta = `${Math.floor(remainingSecs / 60)}m ${Math.floor(remainingSecs % 60)}s remaining`;
+                  }
+                }
+              }
+
+              sendProgress({
+                id: taskId,
+                progress,
+                speed,
+                eta,
+                status: durationSeconds > 0 && progress >= 100 ? 'merging' : 'downloading',
+              });
+            }
+          });
+
+          ffmpegProcess.on('close', (code) => safeFinalize(code));
+          return;
         }
 
         // yt-dlp path. Progress lines ([download] X%) arrive on stdout (verified
         // against the bundled yt-dlp.exe — they do NOT go to stderr here).
-        const ytDlpProcess = customYoutubedl.exec(url, {
-          format: `${formatId}+bestaudio[ext=m4a]/bestaudio/best`,
-          output: finalPath,
-          noCheckCertificates: true,
-          mergeOutputFormat: 'mp4',
-          noPlaylist: true,
-          cookies: cookiePath,
-          ffmpegLocation: getFFmpegPath(),
-        });
+        const ytDlpProcess = spawn(getYtDlpPath(), downloadArgs(url, cookiePath!, selector, finalPath, getFFmpegPath()));
         activeCancellers.set(taskId, () => ytDlpProcess.kill());
-
-        // Mirror the ffmpeg branch: guard against double-finalize and ensure a
-        // spawn/reject error still finalizes (otherwise activeDownloads leaks
-        // and the UI sticks on 'downloading').
-        let ytFinalized = false;
-        const safeFinalizeYt = (code: number | null) => {
-          if (ytFinalized) return;
-          ytFinalized = true;
-          finalize(code);
-        };
-        ytDlpProcess.catch((err) => {
-          console.error('yt-dlp process error:', err.message);
-          safeFinalizeYt(-1);
-        });
+        let ytError = '';
+        ytDlpProcess.stderr.on('data', chunk => { ytError = (ytError + chunk).slice(-4096); });
+        ytDlpProcess.on('error', err => { ytError = err.message; });
 
         ytDlpProcess.stdout.on('data', (data: Buffer) => {
           if (cancelledTaskIds.has(taskId)) return; // cancel won: don't clobber status
@@ -781,7 +629,7 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
           }
         });
 
-        ytDlpProcess.on('close', (code: number | null) => safeFinalizeYt(code));
+        ytDlpProcess.on('close', (code: number | null) => finalize(code, failureReason(ytError.trim() || 'Download failed')));
       };
 
       queueItem.run = executeDownload;
@@ -791,13 +639,13 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
       return { success: true, taskId };
     } catch (error) {
       console.error('Download setup error:', error);
-      return { success: false, error: error.message };
+      return { success: false, error: failureReason(error) };
     }
   });
 
   // Cancel a running (kill the process) or queued (mark) download. The renderer
   // associates the taskId with the original videoInfo/formatId for retry.
-  ipcMain.handle('cancel-download', (event, taskId: string) => {
+  ipcMain.handle('cancel-download', (_event, taskId: string) => {
     const cancel = activeCancellers.get(taskId);
     if (cancel) {
       cancelledTaskIds.add(taskId); // tells finalize() to suppress the spurious error
@@ -834,7 +682,7 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
     shell.openPath(isSafeDownloadDir(dir) ? dir : app.getPath('downloads'));
   });
 
-  ipcMain.on('open-file', (event, filePath) => {
+  ipcMain.on('open-file', (_event, filePath) => {
     // Basic validation: showItemInFolder doesn't execute files, but reject
     // non-string/empty paths to keep the surface tight and consistent with
     // open-downloads-folder.
@@ -842,17 +690,19 @@ async function writeCookiesToFile(targetUrl: string = 'https://www.bilibili.com'
     shell.showItemInFolder(filePath);
   });
 
-app.on('web-contents-created', (event, contents) => {
+app.on('web-contents-created', (_event, contents) => {
   // Force disable DevTools from opening
   contents.on('devtools-opened', () => {
     contents.closeDevTools();
   });
 
   if (contents.getType() === 'webview') {
-    // Clear sniffed URLs on navigation to prevent memory leaks
-    contents.on('did-navigate', () => {
-      sniffedVideoUrls.clear();
+    const viewId = contents.id;
+    contents.on('did-navigate', (_event, url) => pageMedia.navigate(viewId, url));
+    contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+      if (isMainFrame) pageMedia.navigate(viewId, url);
     });
+    contents.once('destroyed', () => pageMedia.forget(viewId));
 
     // Intercept window opens — only allow http(s) navigation from window.open,
     // rejecting file://, javascript:, data: etc. that could leak local content.
@@ -897,17 +747,22 @@ app.whenReady().then(() => {
     console.warn('Stale cookie cleanup failed:', e);
   }
 
-  // Intercept network requests to sniff video streams (.m3u8, .mp4, etc.)
-  session.defaultSession.webRequest.onResponseStarted({ urls: ['<all_urls>'] }, (details) => {
-    const url = details.url.toLowerCase();
-    if (details.resourceType === 'media' || url.includes('.m3u8') || url.includes('.mp4') || url.includes('.flv')) {
-      // Avoid blob/data URLs and internal/private hosts (blind-SSRF guard:
-      // sniffed URLs are later fetched by ffmpeg from the privileged main process).
-      if (!url.startsWith('blob:') && !url.startsWith('data:') && isPublicHttpUrl(details.url)) {
-        sniffedVideoUrls.add(details.url);
-      }
+  const requests = new Map<number, PageRef>();
+  const net = session.defaultSession.webRequest;
+  net.onBeforeRequest((details, done) => {
+    const url = details.frame?.top?.url;
+    const ref = url && details.webContentsId !== undefined && pageMedia.current(details.webContentsId, url);
+    if (ref && !requests.has(details.id)) requests.set(details.id, ref);
+    done({});
+  });
+  net.onResponseStarted(details => {
+    const ref = requests.get(details.id);
+    if ((details.resourceType === 'media' || /\.(?:m3u8|mp4|flv)\b/i.test(details.url)) && isPublicHttpUrl(details.url)) {
+      pageMedia.media(ref)?.add(details.url);
     }
   });
+  net.onCompleted(details => { requests.delete(details.id); });
+  net.onErrorOccurred(details => { requests.delete(details.id); });
 
   createWindow();
 });

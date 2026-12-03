@@ -20,10 +20,10 @@
 
 ## 从源码运行
 
-需要 Node.js 18+ 和 Windows。
+建议使用 Node.js 24 LTS 和 Windows x64。首次安装需要联网获取 Electron、yt-dlp 和 ffmpeg；Linux 可运行离线回归测试。
 
 ```bash
-npm install
+npm ci
 npm run dev        # 启动 Vite dev server + Electron,Renderer HMR
 ```
 
@@ -43,8 +43,8 @@ npm run package    # build -> bytenode 编译 main.js -> electron-builder 输出
 2. 页面右下角出现悬浮下载按钮 —— 点它。
 3. 弹出"Download Quality"对话框,列出可用画质(分辨率 / 编码 / 帧率)。Bilibili 视频如果未登录会提示"请在内置浏览器登录 Bilibili 以解锁 1080p"。
 4. 选一个画质点 Download,下载管理器(顶栏 Downloads 按钮)实时显示进度。
-5. 播放列表(多-P / 番剧)会先列出分集,勾选后批量并发下载。
-6. 下载中可点 ✕ 取消;失败或取消后可点 Retry 重试。
+5. 播放列表会先列出分集。勾选后，每一集都在下载管理器显示：最多 4 集同时解析、8 个任务同时下载。某集失败时可查看原因，点 Retry 只重新解析这一集。
+6. 解析时关闭画质窗口会放弃这次请求，即使开启自动下载也不会入队。已经提交的任务不受影响。下载中可点 ✕ 取消;失败或取消后可点 Retry 重试。
 
 ## 技术栈
 
@@ -76,6 +76,8 @@ scripts/
 ```bash
 npm run dev       # 开发(Vite dev server + Electron,HMR)
 npm run build     # tsc 类型检查 + vite build
+npm test          # 构建并运行离线回归：选流、页面隔离、证书、Cookie 和任务状态
+npm run test:desktop # 图形桌面冒烟：本地样片、关窗、分集失败、取消与重试
 npm run lint      # ESLint
 npm run preview   # 仅预览构建后的渲染器(不启动 Electron)
 npm run package   # 完整打包:build -> bytenode -> electron-builder --win --x64
@@ -84,10 +86,11 @@ npm run package   # 完整打包:build -> bytenode -> electron-builder --win --x
 ## 注意事项与限制
 
 - **仅 Windows x64**:`package.json` 只配置了 `win portable` 目标。
-- **TLS 已放宽**:为兼容本地代理/防火墙,启用了 `ignore-certificate-errors` 并禁用 PostQuantumKeyAgreement,同时剥离所有站点的 CSP(让注入按钮的内联样式生效)。这意味着**不要在内置浏览器里登录对安全性敏感的账号**;Bilibili 这类用于解锁画质的登录则可接受。
+- **HTTPS 与登录态**：内置浏览器保留证书和 CSP 校验；yt-dlp 不忽略证书错误。代理证书不受信任时，应修复证书信任配置，而不是跳过校验。导出的临时 Cookie 文件保留主机、路径和 Secure 范围，只供对应的 yt-dlp 任务使用。
+- **选流与嗅探**：所选视频没有内嵌音轨时，优先合并 M4A，其次合并其他独立音轨；源没有独立音轨时保留原视频。后台分集不会借用当前网页的嗅探结果。
 - **核心引擎字节码化**:`main.js` 在打包时被编译为 `main.jsc`(V8 字节码),换 Electron 大版本需重新 `npm run package`。
 - **DevTools 在生产构建中禁用**:调试请用 `npm run dev` + Vite dev server(渲染器),主进程可临时打开 DevTools 或加 `console.log`。
-- 本项目不收集任何数据,下载记录与设置仅存于本地 `userData/`。
+- 本项目不收集任何数据,设置保存在本地 `userData/`，下载列表只保留在当前会话。
 
 ## 免责声明
 

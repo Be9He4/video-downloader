@@ -1,7 +1,7 @@
 const youtubedl = require('youtube-dl-exec');
 youtubedl('https://www.youtube.com/watch?v=aqz-KE-bpKQ', {
   dumpSingleJson: true,
-  noCheckCertificates: true,
+  ignoreConfig: true,
   noWarnings: true,
   preferFreeFormats: true,
   flatPlaylist: true,
@@ -11,4 +11,5 @@ youtubedl('https://www.youtube.com/watch?v=aqz-KE-bpKQ', {
   console.log('Success!', output.title);
 }).catch(err => {
   console.error('Error:', err.message);
+  process.exitCode = 1;
 });

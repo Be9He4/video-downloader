@@ -9,7 +9,10 @@
     "build": "tsc -b && vite build",
     "package": "npm run build && npx electron scripts/compile.js && electron-builder --win --x64",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "pretest": "npm run build",
+    "test": "node --test tests/*.test.mjs",
+    "test:desktop": "npm run build && electron tests/desktop.cjs"
   },
   "build": {
     "appId": "com.antigravity.videodownloader",

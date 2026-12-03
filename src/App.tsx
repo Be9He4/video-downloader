@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import { AnalysisIntent, EpisodeQueue } from './download-workflow';
 import { pickBestFormat, type VideoInfo, type VideoFormat, type DownloadProgress, type AppSettings, type WebviewElement, type ExtractedData } from './shared/types';
 
 const DEFAULT_SETTINGS: AppSettings = { downloadDirectory: '', autoDownloadHighestQuality: false };
@@ -30,7 +31,12 @@ function App() {
 
   // Request token: each download-button click increments this; stale async
   // resolutions whose token no longer matches are discarded (race guard).
-  const requestTokenRef = useRef(0);
+  const [intent] = useState(() => new AnalysisIntent());
+  const [episodes] = useState(() => new EpisodeQueue());
+  const writeEpisode = (row: DownloadProgress, previousId?: string) => setDownloads(prev =>
+    prev.some(d => d.id === (previousId || row.id))
+      ? prev.map(d => d.id === (previousId || row.id) ? row : d)
+      : [row, ...prev]);
 
   // taskId -> {videoInfo, formatId} so an errored/cancelled download can retry.
   const downloadMetaRef = useRef<Map<string, { videoInfo: VideoInfo; formatId: string }>>(new Map());
@@ -45,7 +51,7 @@ function App() {
     window.electronAPI?.saveSettings(newSettings);
   };
 
-  const closeDialog = () => setShowDialog(false);
+  const closeDialog = () => { intent.cancel(); setShowDialog(false); };
 
   // Stable IPC listeners — subscribe once, never re-subscribe on panel toggle.
   // (Previously this effect depended on showDownloadsMenu, which churned the
@@ -54,8 +60,8 @@ function App() {
     const api = window.electronAPI;
     if (!api) return;
 
-    const removeShowDialogListener = api.onShowDownloadDialog(async (currentUrl: string) => {
-      const token = ++requestTokenRef.current;
+    const removeShowDialogListener = api.onShowDownloadDialog(async (page) => {
+      const current = intent.begin();
       setShowDialog(true);
       setLoading(true);
       setVideoInfo(null);
@@ -132,11 +138,11 @@ function App() {
       }
 
       // A newer click superseded this one — drop the stale result.
-      if (token !== requestTokenRef.current) return;
+      if (!current()) return;
 
-      const result = await api.getVideoInfo(currentUrl, extractedData);
+      const result = await api.getVideoInfo(page.url, extractedData, page).catch((e: Error) => ({ success: false as const, error: e.message }));
 
-      if (token !== requestTokenRef.current) return;
+      if (!current()) return;
 
       if (result.success) {
         if (result.data.isPlaylist) {
@@ -150,7 +156,8 @@ function App() {
           if (best) {
             api.downloadVideo(result.data, best.format_id).then((r) => {
               if (r?.taskId) downloadMetaRef.current.set(r.taskId, { videoInfo: result.data, formatId: best.format_id });
-            });
+              else alert(r.error || 'Could not queue download');
+            }).catch(e => alert(e.message));
           }
           if (!showDownloadsMenuRef.current) setShowDownloadsMenu(true);
         } else {
@@ -160,7 +167,7 @@ function App() {
       } else {
         setLoading(false);
         alert('解析失败: ' + result.error);
-        closeDialog();
+        setShowDialog(false);
       }
     });
 
@@ -177,14 +184,16 @@ function App() {
       // Keep retry meta only for non-terminal failures; drop on success.
       if (data.status === 'completed') {
         downloadMetaRef.current.delete(data.id);
+        episodes.forget(data.id);
       }
     });
 
     return () => {
+      intent.cancel();
       removeShowDialogListener();
       removeDownloadProgressListener();
     };
-  }, []);
+  }, [intent, episodes]);
 
   // Webview navigation listeners — subscribe once. (The previous new-window
   // listener was redundant: main's setWindowOpenHandler already routes window.open
@@ -192,14 +201,20 @@ function App() {
   useEffect(() => {
     const webview = webviewRef.current;
     if (!webview) return;
-    const handleNavigate = (e: Event) => setUrl((e as unknown as { url: string }).url);
+    const handleNavigate = (e: Event) => {
+      const nav = e as Event & { url: string; isMainFrame?: boolean };
+      if (nav.isMainFrame === false) return;
+      intent.cancel();
+      setShowDialog(false);
+      setUrl(nav.url);
+    };
     webview.addEventListener('did-navigate', handleNavigate);
     webview.addEventListener('did-navigate-in-page', handleNavigate);
     return () => {
       webview.removeEventListener('did-navigate', handleNavigate);
       webview.removeEventListener('did-navigate-in-page', handleNavigate);
     };
-  }, []);
+  }, [intent]);
 
   const toggleDownloadsMenu = () => {
     setShowDownloadsMenu(!showDownloadsMenu);
@@ -223,7 +238,8 @@ function App() {
   const handleDownload = async (formatId: string) => {
     const api = window.electronAPI;
     if (api && videoInfo) {
-      const res = await api.downloadVideo(videoInfo, formatId);
+      const res = await api.downloadVideo(videoInfo, formatId).catch((e: Error) => ({ success: false, error: e.message, taskId: undefined }));
+      if (!res.success) { alert(res.error); return; }
       if (res?.taskId) downloadMetaRef.current.set(res.taskId, { videoInfo, formatId });
       closeDialog();
     }
@@ -235,15 +251,21 @@ function App() {
 
   const retryDownload = async (d: DownloadProgress) => {
     const api = window.electronAPI;
+    if (api && episodes.retry(d.id, api, writeEpisode)) return;
     const meta = downloadMetaRef.current.get(d.id);
     if (!api || !meta) return;
-    setDownloads((prev) => prev.filter((x) => x.id !== d.id));
+    const res = await api.downloadVideo(meta.videoInfo, meta.formatId).catch((e: Error) => ({ success: false, error: e.message, taskId: undefined }));
+    if (!res.taskId) {
+      writeEpisode({ ...d, status: 'error', error: res.error || 'Could not queue download' });
+      return;
+    }
+    setDownloads(prev => prev.filter(x => x.id !== d.id));
     downloadMetaRef.current.delete(d.id);
-    const res = await api.downloadVideo(meta.videoInfo, meta.formatId);
-    if (res?.taskId) downloadMetaRef.current.set(res.taskId, meta);
+    downloadMetaRef.current.set(res.taskId, meta);
   };
 
   const dismissDownload = (id: string) => {
+    episodes.forget(id);
     setDownloads((prev) => prev.filter((x) => x.id !== id));
     downloadMetaRef.current.delete(id);
   };
@@ -303,7 +325,7 @@ function App() {
             <span className={`inline-flex h-full w-full cursor-pointer items-center justify-center rounded-full px-5 py-1 text-sm font-medium text-white backdrop-blur-3xl transition-colors ${showDownloadsMenu ? 'bg-slate-800' : 'bg-slate-950 hover:bg-slate-900'}`}>
               Downloads
               {downloads.length > 0 && (
-                <span className="ml-2 bg-blue-500 text-white text-xs px-2 py-0.5 rounded-full">{downloads.filter(d => d.status === 'downloading').length}</span>
+                <span className="ml-2 bg-blue-500 text-white text-xs px-2 py-0.5 rounded-full">{downloads.filter(d => ['queued','resolving','downloading','merging'].includes(d.status)).length}</span>
               )}
             </span>
           </button>
@@ -343,7 +365,9 @@ function App() {
               downloads.map((d) => (
                 <div key={d.id} className="bg-slate-800/50 rounded-xl p-3 border border-white/5 relative overflow-hidden group">
                   <div className="flex gap-3 relative z-10">
-                    <img src={d.thumbnail || 'https://via.placeholder.com/160x90/0f172a/475569'} className="w-16 h-12 object-cover rounded-md shrink-0 bg-slate-900" />
+                    {d.thumbnail
+                      ? <img src={d.thumbnail} alt="" className="w-16 h-12 object-cover rounded-md shrink-0 bg-slate-900" />
+                      : <div aria-hidden="true" className="w-16 h-12 grid place-items-center rounded-md shrink-0 bg-slate-900 text-slate-500">▶</div>}
                     <div className="flex-1 min-w-0">
                       <div className="text-sm font-bold text-slate-200 truncate" title={d.title}>{d.title}</div>
                       <div className="text-xs text-slate-400 flex justify-between mt-1">
@@ -359,6 +383,7 @@ function App() {
                         ></div>
                       </div>
 
+                      {d.status === 'error' && <p role="alert" className="mt-1 text-xs text-rose-300 break-words">{d.error || d.eta}</p>}
                       {/* ETA / Speed or Actions */}
                       <div className="text-[10px] text-slate-500 mt-1.5 flex justify-between items-center">
                         {(d.status === 'downloading' || d.status === 'merging') ? (
@@ -373,8 +398,8 @@ function App() {
                           <button onClick={() => window.electronAPI.openFile(d.filePath ?? '')} className="text-emerald-400 hover:text-emerald-300 font-medium px-2 py-0.5 rounded bg-emerald-500/10">Play File</button>
                         ) : d.status === 'error' || d.status === 'cancelled' ? (
                           <span className="flex gap-2">
-                            <button onClick={() => retryDownload(d)} className="text-blue-400 hover:text-blue-300 font-medium px-2 py-0.5 rounded bg-blue-500/10 hover:bg-blue-500/20 transition-colors">Retry</button>
-                            <button onClick={() => dismissDownload(d.id)} className="text-slate-400 hover:text-slate-200 font-medium px-2 py-0.5 rounded bg-slate-500/10 hover:bg-slate-500/20 transition-colors">Dismiss</button>
+                            <button onClick={() => retryDownload(d)} className="text-xs text-blue-400 hover:text-blue-300 font-medium px-2 py-1 rounded bg-blue-500/10 hover:bg-blue-500/20 transition-colors">Retry</button>
+                            <button onClick={() => dismissDownload(d.id)} className="text-xs text-slate-400 hover:text-slate-200 font-medium px-2 py-1 rounded bg-slate-500/10 hover:bg-slate-500/20 transition-colors">Dismiss</button>
                           </span>
                         ) : (
                           <span className="text-slate-400">{d.eta}</span>
@@ -442,7 +467,7 @@ function App() {
                 <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-blue-500 via-purple-500 to-blue-500 animate-gradient-x"></div>
               <div className="flex justify-between items-center mb-6">
                 <h2 className="text-xl font-bold text-white tracking-wide">Download Quality</h2>
-                <button onClick={closeDialog} className="text-slate-400 hover:text-white transition-colors bg-white/5 hover:bg-white/10 p-2 rounded-full">
+                <button onClick={closeDialog} aria-label="Close quality dialog" className="text-slate-400 hover:text-white transition-colors bg-white/5 hover:bg-white/10 p-2 rounded-full">
                   <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
                 </button>
               </div>
@@ -513,33 +538,12 @@ function App() {
                     </div>
 
                     <button
-                      onClick={async () => {
+                      onClick={() => {
                         const api = window.electronAPI;
                         setShowDialog(false);
                         if (!showDownloadsMenuRef.current) setShowDownloadsMenu(true);
                         const selectedList = (videoInfo.episodes ?? []).filter((e) => selectedEpisodes.has(e.id));
-                        // Concurrency-limited parallel fetch + download (was serial,
-                        // which made large playlists wait on each episode one-by-one).
-                        const limit = Math.min(4, selectedList.length);
-                        let idx = 0;
-                        const worker = async () => {
-                          while (idx < selectedList.length) {
-                            const ep = selectedList[idx++];
-                            try {
-                              const result = await api.getVideoInfo(ep.url, null);
-                              if (result.success && result.data?.formats?.length) {
-                                const best = pickBestFormat(result.data.formats ?? []);
-                                if (best) {
-                                  const res = await api.downloadVideo(result.data, best.format_id);
-                                  if (res?.taskId) downloadMetaRef.current.set(res.taskId, { videoInfo: result.data, formatId: best.format_id });
-                                }
-                              }
-                            } catch (e) {
-                              console.error('episode fetch failed', ep.url, e);
-                            }
-                          }
-                        };
-                        await Promise.all(Array.from({ length: limit }, worker));
+                        for (const ep of selectedList) episodes.submit(ep, api, writeEpisode);
                       }}
                       disabled={selectedEpisodes.size === 0}
                       className="w-full py-3.5 bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 disabled:from-slate-700 disabled:to-slate-700 disabled:text-slate-500 text-white rounded-xl font-bold text-sm shadow-[0_0_20px_rgba(59,130,246,0.3)] transition-all transform hover:scale-[1.02] active:scale-95"

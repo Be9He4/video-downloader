@@ -37,6 +37,7 @@ export interface VideoInfo {
 }
 
 export type DownloadStatus =
+  | 'resolving'
   | 'queued'
   | 'downloading'
   | 'merging'
@@ -51,6 +52,7 @@ export interface DownloadProgress {
   progress: number;
   speed?: string;
   eta?: string;
+  error?: string;
   thumbnail?: string;
   filePath?: string;
 }
@@ -76,18 +78,15 @@ export interface ExtractedData {
   title?: string;
 }
 
-export interface VideoInfoResult {
-  success: boolean;
-  data: VideoInfo;
-  error?: string;
-}
+export type VideoInfoResult = { success: true; data: VideoInfo } | { success: false; error: string };
+export interface PageRef { viewId: number; url: string; generation: number }
 
 /** The shape of window.electronAPI exposed by electron/preload.ts. */
 export interface ElectronAPI {
-  onShowDownloadDialog: (callback: (url: string) => void) => () => void;
-  getVideoInfo: (url: string, extractedData: ExtractedData | null) => Promise<VideoInfoResult>;
+  onShowDownloadDialog: (callback: (page: PageRef) => void) => () => void;
+  getVideoInfo: (url: string, extractedData: ExtractedData | null, page?: PageRef) => Promise<VideoInfoResult>;
   getInjectPath: () => string;
-  downloadVideo: (videoInfo: VideoInfo, formatId: string) => Promise<DownloadVideoResult>;
+  downloadVideo: (videoInfo: VideoInfo, formatId: string, taskId?: string) => Promise<DownloadVideoResult>;
   cancelDownload: (taskId: string) => Promise<boolean>;
   openDownloadsFolder: () => void;
   openFile: (filePath: string) => void;
